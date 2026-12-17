@@ -19,8 +19,8 @@ runtime direction). A C ABI header is added with the first Linux backend, not be
 4. **One write path per setting.** Every surface (quick settings, settings pages, plugins, shortcuts) goes through the
    same operation. No surface writes the system directly.
 5. **Permission class.** Each write names a class: `normal`, `risky` (system settings, privileged helper) or `private`
-   (reads other apps' data). Plugins reach the library only through the Application Interface API and FibreWall; the
-   library does not decide a plugin's grants.
+   (reads other apps' data). Plugins reach every operation here only through the plugin Host APIs (section 6), where the
+   broker applies the plugin's grant, quota and audit entry. This library does not decide a plugin's grants.
 6. **Stable ids.** Outputs and devices are keyed by a stable id that survives reconnects and reboots (Android
    `Display.getUniqueId`; Linux EDID make/model/serial or connector name when none).
 7. **No blocking on the UI thread.** Anything that touches disk, D-Bus, binder or a helper is asynchronous and cancellable.
@@ -126,17 +126,58 @@ Carabiner; this library holds the client and the contract, and Carabiner holds t
 `Output` models, `QuickSetting` catalog model. They carry their own tests and move in the change that deletes the
 OniiDroid copy ("replace in place").
 
-## 6. Open points for Mech
+## 6. Plugin API alignment (decided by Mech, 2026-12-17)
 
-1. Is the Application Interface API the way Lavender-specific controls (secure mode, environment indicators) reach this
-   library, rather than a second path? This spec assumes yes.
-2. Should night light, brightness and output power stay in this library, or live only in Carabiner's facade with this
-   library calling it? This spec assumes: the contract here, the implementation in Carabiner.
-3. Network and Bluetooth: kept here (as in the sketch) or split to their own library later.
-4. Whether the quick-settings catalog is data (this spec) or code per surface.
+Lavender-specific control does not get its own path, and it is not only the Application Interface API. OniiDroid's plugin
+API (`oniidroid` `docs/plugin-api.md`) has several plugin kinds (`native_bundle`, `python`, `flutter_embed`,
+`app_interface`), one contract for all of them, and one Host API catalogue; "we use the same specs for everything". So
+every service here is exposed to plugins as a Host API in that catalogue, on every platform, through the broker.
+
+| Service here | Host API group (catalogue id) | Permission (section 4.1) | State of the plugin spec |
+| --- | --- | --- | --- |
+| PowerService.state, keepAwake | D7 `power.get_state`, `power.keep_awake`, events `power.low`, `power.charging` | `power.state`, `power.keep_awake` | `get_state` built; the rest to align |
+| DisplayService.outputs, events | D8 `display.list`, events `display.added/removed` | `display.info` | not built; needs `outputs` fields from section 2 |
+| DisplayService brightness, layout writes | D8 `display.set` | `display.control` (dangerous) | not built; layout, mode, scale, power and night light are **not in D8 yet** |
+| AudioService routes and volume | D9 `audio.routes`, `audio.set_route`, `audio.volume` | `audio.control` | not built |
+| NetworkService state, links | D1 `net.get_state`, D12 `net.get_links` | `net.state`, `net.sockets` | built; add `net.changed` |
+| Bluetooth | D13 `bt.devices`, `bt.connect` | `bt.devices` | not built |
+| NotificationService | `notify` | `notify` | built on Android |
+| QuickSettingsService | facets (`ui.status_tile`, section 1.10 facet targets) | per facet | catalog is data, see below |
+
+What the plugin spec needs (to be expanded, same contract, no second spec):
+
+1. D8 grows from brightness to the display contract here: modes, scale, transform, enable, primary, layout apply (atomic),
+   output power, refresh rate, night light. Each write is `display.control`; layout apply is its own risk line.
+2. D8 and D9 are marked per platform, not "Android only": where a platform lacks a control the call returns
+   `UNSUPPORTED` with the plain reason (rule 1), as today.
+3. Desktop-only or Lavender-only controls (compartment and secure-mode indicators, form-factor override) are Host APIs of
+   the `app_interface` kind or `native_bundle` kind like any other, declared in the same catalogue, never a side channel.
+4. A table in the plugin spec maps each Host API call to the operation here, so the two documents cannot drift.
+
+Open: the exact new call names follow the plugin spec's naming rule (`<area>.<verb>_<object>`), so they are chosen when
+the plugin spec is edited, not here.
+
+## 6a. Decided
+
+| Point | Decision |
+| --- | --- |
+| Where Lavender-specific controls go | Through the full plugin API, all plugin kinds (section 6). Not a separate path. |
+| Night light, brightness, output power | Contract here, implemented in Carabiner (`nightlight.c`, `dpms.c`). |
+| Network and Bluetooth | Stay in this library for now. |
+| Quick-settings catalog | Data (one catalog model, each surface renders it). |
+
+## 6b. Display contract and what Carabiner and Lavender Settings are building
+
+The parity session is building display management now. On 2026-12-17 Carabiner `develop` gained
+`org.mytop.Carabiner.OpenSettings` (commit `a5c9618`): Lavender Settings is opened over a private connection that may
+configure displays, and Lavender Settings `develop` (`d64ce83`) asks Carabiner to open it so the Display page can change
+displays. Consequence for this spec: on Linux the write path for `applyLayout`, `setMode`, `setScale`, `setTransform`,
+`setEnabled`, `setPrimary` is that private, compositor-granted connection plus `kde_output_management_v2`, not an open
+D-Bus method. Reads stay on `kde_output_device_v2`. Plugins reach the writes only through D8 and the broker. This section
+is kept in step with that work and is rechecked when either repo changes its display code.
 
 ## 7. Not verified
 
-Android file names are from `oniidroid` `develop` on 2026-12-17 and were not compiled. Linux service names come from the
+Android file names are from `oniidroid` `develop` on 2026-12-17 and were not compiled. The parity session's display work (section 6b) was read by commit message and stat only, not line by line. Linux service names come from the
 sketch (read from Plasma 6.8.4 sources) and the Carabiner source; none was run. DND on Plasma and
 `net.hadess.PowerProfiles` on Bazzite are unconfirmed.
